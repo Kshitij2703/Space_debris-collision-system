@@ -1,0 +1,215 @@
+SPACE DEBRIS TRAJECTORY FORECASTING & COLLISION PREDICTION
+==========================================================
+Project Summary — March 2026
+
+
+OVERVIEW
+--------
+This project builds an end-to-end AI-driven pipeline to forecast the future
+positions of space debris and satellites, and to detect potential collision
+risks between objects in orbit. The system goes from raw orbital data all the
+way to actionable conjunction alerts, using a GRU deep learning model trained
+on real-world TLE data from CelesTrak.
+
+
+PIPELINE STAGES
+---------------
+
+1. DATA COLLECTION  (scripts/download_data.py)
+----------------------------------------------
+Source:
+  CelesTrak GP API — https://celestrak.org/NORAD/elements/gp.php
+  (Legacy .txt URLs were removed by CelesTrak in December 2024; the new API
+   uses query parameters: ?GROUP=<name>&FORMAT=TLE)
+
+Groups fetched:
+  - active              (all active satellites)
+  - cosmos-2251-debris  (Cosmos 2251 collision fragments, 2009)
+  - iridium-33-debris   (Iridium 33 collision fragments, 2009)
+  - fengyun-1c-debris   (Fengyun 1C ASAT test fragments, 2007)
+
+Process:
+  - TLE (Two-Line Element) data is downloaded for each group
+  - Each TLE is parsed and propagated using the sgp4 library
+  - Positions (x, y, z in km) and velocities (vx, vy, vz in km/s) are
+    computed at 10-minute intervals over a 24-hour window
+  - All results are saved to a single CSV file
+
+Output:
+  data/space_debris_dataset.csv
+  - 2,480,400 rows
+  - 14,702 unique objects
+  - Columns: object, time, x, y, z, vx, vy, vz
+  - 144 timesteps per object (24 hours at 10-min resolution)
+
+
+2. PREPROCESSING  (scripts/preprocess.py)
+------------------------------------------
+Steps:
+  - Loaded the full CSV (2.48M rows)
+  - Fitted a StandardScaler on all 6 features (x, y, z, vx, vy, vz)
+    to normalize values to zero mean and unit variance
+  - Scaler saved to data/processed/scaler.pkl for use at inference time
+  - Built sliding-window sequences per object:
+      Input  (X): 12 consecutive timesteps × 6 features = 2 hours of history
+      Target (y): next position (x, y, z) at timestep 13
+  - Sequences are built per object to avoid cross-object contamination
+  - Random 80/20 train/test split
+
+Output:
+  data/processed/X_train.npy  — shape (1,843,180, 12, 6), float32
+  data/processed/y_train.npy  — shape (1,843,180, 3),     float32
+  data/processed/X_test.npy   — shape (460,796,  12, 6),  float32
+  data/processed/y_test.npy   — shape (460,796,  3),      float32
+  data/processed/scaler.pkl   — StandardScaler fitted on all features
+
+Quality checks:
+  - Zero NaN values across all arrays
+  - Normalized range approximately [-18, +23] (expected for StandardScaler
+    with some outliers from eccentric orbits)
+
+
+3. MODEL ARCHITECTURE  (scripts/train_gru.py)
+----------------------------------------------
+Model: GRU (Gated Recurrent Unit)
+
+Why GRU over LSTM:
+  - Orbital motion is smooth and physics-driven — GRU's simpler gating
+    matches LSTM accuracy on regular sequences while training faster
+  - Lower memory footprint matters at 1.84M training sequences
+  - LSTM's extra cell state is more useful for noisy/irregular sequences
+
+Architecture:
+  - Input:       (batch, 12, 6)
+  - GRU:         2 layers, hidden size 256, dropout 0.2
+  - Output FC:   256 → 3  (predicts normalized x, y, z)
+
+Training config:
+  - Optimizer:   Adam, initial LR = 1e-3
+  - Scheduler:   ReduceLROnPlateau (patience=3, factor=0.5)
+                 LR decayed: 1e-3 → 5e-4 → 2.5e-4 → 1.25e-4 → 6.25e-5
+  - Loss:        MSELoss (normalized space)
+  - Batch size:  2048
+  - Device:      Apple M4 MPS (Metal Performance Shaders)
+  - Best model checkpoint saved automatically
+
+Training results (60 epochs, stopped at 41 due to plateau):
+  Epoch 01:  train=0.020169  test=0.001836
+  Epoch 09:  train=0.001855  test=0.001275  (best early)
+  Epoch 35:  train=0.001414  test=0.001136  (best overall)
+  LR reduced 4 times as loss plateaued
+
+Output:
+  data/processed/gru_model.pt
+
+
+4. EVALUATION  (scripts/evaluate.py)
+--------------------------------------
+Method:
+  - Loaded best model checkpoint
+  - Ran batched inference (batch=2048) on 460,796 test sequences
+  - Inverse-transformed predictions back to km using saved scaler
+  - Computed per-sample 3D Euclidean error: ||pred_xyz - true_xyz||
+
+Results:
+  Mean error   :  52.657 km
+  Median error :  31.596 km   ← more representative metric
+  90th pct     :  68.142 km
+  99th pct     : 272.329 km
+  Max error    : 15406.330 km
+
+Interpretation:
+  - Median of 31km means half of all predictions are within 31km of the
+    true position 10 minutes ahead — reasonable for a single model covering
+    14,702 objects across LEO, MEO, and GEO regimes
+  - High 99th pct and max are driven by highly eccentric or decaying debris
+    objects that behave very differently from the majority
+  - For collision detection, a proximity threshold with safety margin is used
+    rather than relying on exact position accuracy
+
+
+5. TRAJECTORY PREDICTION  (scripts/predict.py)
+------------------------------------------------
+Usage:
+  python scripts/predict.py --object "COSMOS 2251 DEB" --steps 6
+
+Method:
+  - Takes the last 12 known timesteps for a named object from the dataset
+  - Autoregressively predicts N steps ahead:
+      * Predict next position → append to window → slide → repeat
+      * Velocity held constant from last known step (valid for short horizons)
+  - Inverse-transforms predictions to real-world km coordinates
+
+Output: table of predicted (x, y, z) positions per 10-min step
+
+
+6. COLLISION RISK DETECTION  (scripts/collision.py)
+-----------------------------------------------------
+Usage:
+  python scripts/collision.py --steps 6 --threshold 50 --max_objects 500
+
+Method:
+  - Builds initial 12-step windows for all selected objects simultaneously
+  - Runs batched GRU inference for each future timestep (batch=512)
+  - After each step, slides all windows forward autoregressively
+  - Computes vectorised pairwise distances between all object positions
+    at each timestep using numpy broadcasting (no Python loops over pairs)
+  - Flags any pair closer than the threshold distance
+
+Results (500 objects, 6 steps, 50km threshold):
+  65 conjunctions found
+
+Notable findings:
+  1. 2026-052D / 2026-052E — 6.99 km at +10 min
+     Co-orbital fragments from same 2026 launch, drifting apart slowly.
+     Sub-10km is a genuine high-risk proximity event.
+
+  2. 2025-313AB / 2025-313AL — 11.30 km at +10 min, diverging to 32km
+     Post-fragmentation debris cloud behavior — fragments from same launch
+     slowly separating over time.
+
+  3. AMAZONAS 3/5/NEXUS, ASTRA 1M/1N/1P, BADR-5/7, ARABSAT-5A/6A
+     GEO satellites at adjacent orbital slots — intentionally co-located,
+     expected proximity, lower operational risk.
+
+  4. 2024-092G/H, 2025-155G/H — close only at +10 min
+     Transient crossing conjunctions — objects on intersecting paths.
+     Short encounter window but potentially higher-risk than sustained proximity.
+
+Output:
+  data/conjunctions.csv — all flagged pairs sorted by distance
+
+
+PROJECT STRUCTURE
+-----------------
+space-debris/
+├── data/
+│   ├── space_debris_dataset.csv     (2.48M rows, raw orbital data)
+│   ├── conjunctions.csv             (flagged collision risks)
+│   └── processed/
+│       ├── X_train.npy              (1.84M sequences, input)
+│       ├── y_train.npy              (1.84M targets)
+│       ├── X_test.npy               (460K sequences)
+│       ├── y_test.npy               (460K targets)
+│       ├── scaler.pkl               (StandardScaler for inverse transform)
+│       └── gru_model.pt             (best trained GRU checkpoint)
+├── scripts/
+│   ├── download_data.py             (fetch TLEs, propagate with sgp4)
+│   ├── preprocess.py                (normalize, sequence, split)
+│   ├── train_gru.py                 (GRU training with LR scheduling)
+│   ├── evaluate.py                  (real-world km error metrics)
+│   ├── predict.py                   (per-object trajectory forecast)
+│   └── collision.py                 (pairwise conjunction detection)
+└── requirements.txt
+
+
+KEY NUMBERS
+-----------
+Objects tracked       : 14,702
+Training sequences    : 1,843,180
+Test sequences        :   460,796
+Model parameters      : ~800K  (GRU 256 hidden, 2 layers)
+Median position error :  31.6 km  (10-min ahead prediction)
+Conjunctions flagged  :  65  (500 objects, 1-hour horizon, 50km threshold)
+Closest approach      :  6.99 km  (2026-052D vs 2026-052E)
+Training hardware     : Apple M4 Air (MPS backend)

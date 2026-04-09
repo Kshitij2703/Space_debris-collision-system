@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Space Debris Tracker</title>
+<script src="https://cdn.plot.ly/plotly-2.27.0.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { background: #0d1117; color: #e6edf3; font-family: 'Segoe UI', sans-serif; }
+  header { padding: 20px 32px; border-bottom: 1px solid #21262d; display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 1.3rem; font-weight: 600; }
+  header span { font-size: 0.85rem; color: #8b949e; }
+  .layout { display: grid; grid-template-columns: 320px 1fr; height: calc(100vh - 61px); }
+  .sidebar { border-right: 1px solid #21262d; overflow-y: auto; padding: 16px; display: flex; flex-direction: column; gap: 20px; }
+  .section-title { font-size: 0.75rem; font-weight: 600; color: #8b949e; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px; }
+  select, input[type=range] { width: 100%; background: #161b22; border: 1px solid #30363d; color: #e6edf3; border-radius: 6px; padding: 6px 10px; font-size: 0.85rem; }
+  button { width: 100%; padding: 8px; border-radius: 6px; border: none; cursor: pointer; font-size: 0.85rem; font-weight: 600; }
+  .btn-primary { background: #238636; color: white; }
+  .btn-primary:hover { background: #2ea043; }
+  .btn-secondary { background: #1f6feb; color: white; }
+  .btn-secondary:hover { background: #388bfd; }
+  #plot { width: 100%; height: 100%; }
+  .conj-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
+  .conj-table th { color: #8b949e; text-align: left; padding: 4px 6px; border-bottom: 1px solid #21262d; }
+  .conj-table td { padding: 5px 6px; border-bottom: 1px solid #161b22; cursor: pointer; }
+  .conj-table tr:hover td { background: #161b22; }
+  .badge { padding: 2px 7px; border-radius: 10px; font-size: 0.7rem; font-weight: 700; }
+  .CRITICAL { background: #da3633; color: white; }
+  .HIGH     { background: #d29922; color: black; }
+  .MEDIUM   { background: #1f6feb; color: white; }
+  .LOW      { background: #238636; color: white; }
+  .steps-label { font-size: 0.8rem; color: #8b949e; display: flex; justify-content: space-between; }
+  #status { font-size: 0.8rem; color: #8b949e; min-height: 18px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🛰 Space Debris Tracker</h1>
+  <span>GRU-based trajectory forecasting &amp; collision risk</span>
+</header>
+<div class="layout">
+  <div class="sidebar">
+
+    <!-- Single object prediction -->
+    <div>
+      <div class="section-title">Trajectory Prediction</div>
+      <select id="obj-select">
+        {% for o in objects %}<option value="{{ o }}">{{ o }}</option>{% endfor %}
+      </select>
+      <div class="steps-label" style="margin-top:10px;">
+        <span>Steps ahead</span><span id="steps-val">6 (60 min)</span>
+      </div>
+      <input type="range" id="steps-range" min="1" max="12" value="6"
+             oninput="document.getElementById('steps-val').textContent=this.value+' ('+this.value*10+' min)'">
+      <button class="btn-primary" style="margin-top:8px;" onclick="predictSingle()">Predict Trajectory</button>
+    </div>
+
+    <!-- Conjunction pairs -->
+    <div>
+      <div class="section-title">Conjunction Pairs (click to visualize)</div>
+      <table class="conj-table">
+        <thead><tr><th>Object A</th><th>Object B</th><th>km</th><th>Risk</th></tr></thead>
+        <tbody>
+        {% for c in conjunctions %}
+        <tr onclick="loadConjunction('{{ c.object_A }}','{{ c.object_B }}')">
+          <td>{{ c.object_A }}</td>
+          <td>{{ c.object_B }}</td>
+          <td>{{ c.min_dist }}</td>
+          <td><span class="badge {{ c.level }}">{{ c.level }}</span></td>
+        </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+
+    <div id="status"></div>
+  </div>
+
+  <div id="plot"></div>
+</div>
+
+<script>
+const EARTH_R = 6371;
+
+function earthSphere() {
+  const N = 40;
+  const x=[], y=[], z=[];
+  for (let i=0;i<=N;i++) {
+    const row_x=[], row_y=[], row_z=[];
+    for (let j=0;j<=N;j++) {
+      const u=2*Math.PI*j/N, v=Math.PI*i/N;
+      row_x.push(EARTH_R*Math.cos(u)*Math.sin(v));
+      row_y.push(EARTH_R*Math.sin(u)*Math.sin(v));
+      row_z.push(EARTH_R*Math.cos(v));
+    }
+    x.push(row_x); y.push(row_y); z.push(row_z);
+  }
+  return {type:'surface', x, y, z,
+    colorscale:[[0,'#1a6b9a'],[1,'#2ecc71']],
+    showscale:false, opacity:0.5, name:'Earth', hoverinfo:'skip'};
+}
+
+function makeLine(pts, name, color, dash='solid', width=3) {
+  return {type:'scatter3d', mode:'lines+markers',
+    x:pts.map(p=>p[0]), y:pts.map(p=>p[1]), z:pts.map(p=>p[2]),
+    name, line:{color, width, dash}, marker:{size:2, color},
+    hovertemplate:`<b>${name}</b><br>x:%{x:.1f} y:%{y:.1f} z:%{z:.1f} km<extra></extra>`};
+}
+
+function setStatus(msg) { document.getElementById('status').textContent = msg; }
+
+function renderPlot(traces, title) {
+  Plotly.react('plot', traces, {
+    title:{text:title, font:{color:'#e6edf3'}},
+    paper_bgcolor:'#0d1117', plot_bgcolor:'#0d1117',
+    scene:{bgcolor:'#0d1117',
+      xaxis:{title:'X (km)', color:'#8b949e', gridcolor:'#21262d'},
+      yaxis:{title:'Y (km)', color:'#8b949e', gridcolor:'#21262d'},
+      zaxis:{title:'Z (km)', color:'#8b949e', gridcolor:'#21262d'}},
+    legend:{bgcolor:'#161b22', font:{color:'#e6edf3'}},
+    margin:{l:0,r:0,t:40,b:0}
+  }, {responsive:true});
+}
+
+async function predictSingle() {
+  const obj   = document.getElementById('obj-select').value;
+  const steps = document.getElementById('steps-range').value;
+  setStatus('Predicting...');
+  const res  = await fetch('/predict', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({object:obj, steps})});
+  const data = await res.json();
+  if (data.error) { setStatus(data.error); return; }
+  const traces = [
+    earthSphere(),
+    makeLine(data.history,     `${obj} — history`,    '#58a6ff', 'dot',   2),
+    makeLine([data.history.at(-1), ...data.predictions],
+                               `${obj} — predicted`,  '#f78166', 'solid', 4),
+  ];
+  renderPlot(traces, `Trajectory: ${obj}`);
+  setStatus(`Predicted ${steps} steps (${steps*10} min ahead)`);
+}
+
+async function loadConjunction(a, b) {
+  const steps = document.getElementById('steps-range').value;
+  setStatus('Loading conjunction...');
+  const res  = await fetch('/conjunction', {method:'POST',
+    headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({object_A:a, object_B:b, steps})});
+  const data = await res.json();
+  if (data.error) { setStatus(data.error); return; }
+  const r = data.risk;
+  const traces = [
+    earthSphere(),
+    makeLine(data.object_A.history,    `${a} — history`,   '#58a6ff','dot',  2),
+    makeLine([data.object_A.history.at(-1),...data.object_A.predictions],
+                                       `${a} — predicted`, '#58a6ff','solid',4),
+    makeLine(data.object_B.history,    `${b} — history`,   '#f78166','dot',  2),
+    makeLine([data.object_B.history.at(-1),...data.object_B.predictions],
+                                       `${b} — predicted`, '#f78166','solid',4),
+  ];
+  renderPlot(traces, `Conjunction: ${a} vs ${b}`);
+  setStatus(`Risk: ${r.level} (score ${r.score}/100) | Min dist: ${r.min_dist} km | Trend: ${r.trend}`);
+}
+
+// init with earth
+renderPlot([earthSphere()], 'Select an object or click a conjunction pair');
+</script>
+</body>
+</html>

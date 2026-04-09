@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.env
+venv/
+
+# Data — large files, not for version control
+data/space_debris_dataset.csv
+data/processed/X_train.npy
+data/processed/X_test.npy
+data/processed/y_train.npy
+data/processed/y_test.npy
+data/processed/gru_model.pt
+data/processed/scaler.pkl
+
+# OS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
