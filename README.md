@@ -107,6 +107,7 @@ Features:
 - Median error of ~31 km is sufficient for conjunction screening but not for operational collision avoidance (which requires meter-level precision)
 - Velocity is held constant during autoregressive prediction — accuracy degrades beyond ~3–4 steps
 - Model covers all orbital regimes with a single architecture; a regime-specific ensemble would improve accuracy
+- Training targets are themselves SGP4 propagations, so the GRU learns to approximate SGP4. It has not yet been compared against simple baselines (constant-velocity extrapolation, or SGP4 propagated from an older TLE epoch); that comparison is the next step to show where a learned model adds value (e.g. learning TLE error growth from real tracking data)
 
 ## Requirements
 
